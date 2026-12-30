@@ -45,7 +45,7 @@ services:
       - key: MAX_CONCURRENT_AI_JOBS
         value: "2"
       - key: ENABLE_OCR
-        value: "false" # free plan: OCR would exceed 512 MB
+        value: "false" # free plan: OCR would exceed 512 MB; sheets are read by the AI provider instead
       - key: APP_TIMEZONE
         value: Asia/Kolkata
       - key: TOKEN_EXPIRY_DAYS

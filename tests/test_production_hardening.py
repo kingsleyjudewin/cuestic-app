@@ -365,12 +365,50 @@ def test_baseline_scan_records_without_notifying(app, sample_event, seed_members
         assert sent == []
 
 
-def test_ocr_can_be_disabled_on_small_hosts(app, client, admin_user):
+def test_ocr_can_be_disabled_on_small_hosts(app, client, admin_user, monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GROK_API_KEY", raising=False)
     app.config["ENABLE_OCR"] = False
     try:
         r = client.post("/api/v1/documentation/attendance/process", headers=admin_user["headers"],
                         json={"file_base64": "aGVsbG8=", "filename": "a.png"})
         assert r.status_code == 503
         assert r.get_json()["error"]["code"] == "OCR_DISABLED"
+    finally:
+        app.config["ENABLE_OCR"] = True
+
+
+def test_attendance_uses_ai_vision_when_ocr_disabled(app, client, admin_user, monkeypatch):
+    import base64
+    import io
+    from PIL import Image
+    from app.services.ai_service import GeminiProvider
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("AI_PROVIDER", "gemini")
+    monkeypatch.delenv("GROK_API_KEY", raising=False)
+    reply = ('```json\n[{"reg_no": "2460001", "name": "A", "signed": "yes"},'
+             '{"reg_no": "2462002", "name": "B", "signed": "no"},'
+             '{"reg_no": "2460001", "name": "A", "signed": "yes"}]\n```')
+    monkeypatch.setattr(GeminiProvider, "generate", lambda self, **kwargs: reply)
+
+    buf = io.BytesIO()
+    Image.new("RGB", (100, 100), "white").save(buf, format="PNG")
+    body = {"file_base64": base64.b64encode(buf.getvalue()).decode(), "filename": "a.png"}
+    app.config["ENABLE_OCR"] = False
+    try:
+        r = client.post("/api/v1/documentation/attendance/process",
+                        headers=admin_user["headers"], json=body)
+        assert r.status_code == 200
+        data = r.get_json()["data"]
+        assert [x["status"] for x in data["records"]] == ["Verified", "Excluded", "Duplicate"]
+        assert data["summary"]["total_verified_unique"] == 1
+
+        # An unreadable answer is an error, never an empty or partial attendance list.
+        monkeypatch.setattr(GeminiProvider, "generate", lambda self, **kwargs: '[{"reg_no": "24600')
+        r = client.post("/api/v1/documentation/attendance/process",
+                        headers=admin_user["headers"], json=body)
+        assert r.status_code == 502
+        assert r.get_json()["error"]["code"] == "AI_EXTRACTION_FAILED"
     finally:
         app.config["ENABLE_OCR"] = True

@@ -107,6 +107,8 @@ class BaseAIProvider:
         system_instruction: Optional[str] = None,
         image_base64: Optional[str] = None,
         image_mime_type: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        timeout: Optional[int] = None,
     ) -> str:
         raise NotImplementedError
 
@@ -125,6 +127,8 @@ class GeminiProvider(BaseAIProvider):
         system_instruction: Optional[str] = None,
         image_base64: Optional[str] = None,
         image_mime_type: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        timeout: Optional[int] = None,
     ) -> str:
         parts = []
         if image_base64:
@@ -142,7 +146,7 @@ class GeminiProvider(BaseAIProvider):
             "contents": [{"role": "user", "parts": parts}],
             "generationConfig": {
                 "temperature": 0.2,
-                "maxOutputTokens": 2048,
+                "maxOutputTokens": max_tokens or 2048,
             }
         }
 
@@ -157,7 +161,7 @@ class GeminiProvider(BaseAIProvider):
             # are logged / returned to the client.
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             try:
-                resp = requests.post(url, json=payload, headers={"x-goog-api-key": self.api_key}, timeout=22)
+                resp = requests.post(url, json=payload, headers={"x-goog-api-key": self.api_key}, timeout=timeout or 22)
                 if resp.status_code == 200:
                     data = resp.json()
                     candidates = data.get("candidates", [])
@@ -202,6 +206,8 @@ class GrokProvider(BaseAIProvider):
         system_instruction: Optional[str] = None,
         image_base64: Optional[str] = None,
         image_mime_type: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        timeout: Optional[int] = None,
     ) -> str:
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -230,11 +236,11 @@ class GrokProvider(BaseAIProvider):
             "model": self.model_name,
             "messages": messages,
             "temperature": 0.2,
-            "max_tokens": 950 if self.is_groq else 2048,
+            "max_tokens": max_tokens or (950 if self.is_groq else 2048),
         }
 
         try:
-            resp = requests.post(self.endpoint, headers=headers, json=payload, timeout=30)
+            resp = requests.post(self.endpoint, headers=headers, json=payload, timeout=timeout or 30)
             if resp.status_code != 200:
                 logger.error("Grok API error: %d - %s", resp.status_code, resp.text)
                 raise ValidationError(f"Grok API error ({resp.status_code}): {resp.text}")

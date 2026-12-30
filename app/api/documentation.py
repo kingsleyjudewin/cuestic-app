@@ -387,9 +387,11 @@ def process_attendance():
     Process attendance sheets (PDF/Image) using OCR and verify signature presence.
     Extracts registration numbers, signature detection status, and class mappings.
     """
-    if not current_app.config.get("ENABLE_OCR", True):
+    # Without local OCR (512 MB hosts) the sheet is read by a configured AI vision provider.
+    use_ocr = current_app.config.get("ENABLE_OCR", True)
+    if not use_ocr and not (AIService.is_configured("gemini") or AIService.is_configured("grok")):
         raise AppError(
-            "Attendance OCR is turned off on this server (not enough memory). "
+            "Attendance OCR is turned off on this server and no AI provider is configured. "
             "Enter attendance manually or ask the administrator to enable it.",
             code="OCR_DISABLED",
             status_code=503,
@@ -426,14 +428,19 @@ def process_attendance():
     except Exception:
         member_dir = {}
 
-    # OCR runs in an isolated, lower-priority process so it cannot starve other requests.
-    result = run_isolated(
-        ocr_attendance_job,
-        file_bytes,
-        filename,
-        member_dir,
-        existing_records,
-    )
+    if use_ocr:
+        # OCR runs in an isolated, lower-priority process so it cannot starve other requests.
+        result = run_isolated(
+            ocr_attendance_job,
+            file_bytes,
+            filename,
+            member_dir,
+            existing_records,
+        )
+    else:
+        result = AttendanceOCRService.process_with_vision_ai(
+            file_bytes, filename, member_dir, existing_records
+        )
 
     if not result.get("success"):
         raise ValidationError(result.get("error", "Failed to process attendance sheet."))

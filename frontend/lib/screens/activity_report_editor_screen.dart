@@ -1485,9 +1485,17 @@ class _ActivityReportEditorScreenState extends State<ActivityReportEditorScreen>
         }
       }
 
+      // Each response only summarises its own page; recompute over all pages.
+      if (_attendanceBase64.length > 1) {
+        final combined = await widget.docService.verifyAttendance(records: accumulatedRecords);
+        lastSummary = Map<String, dynamic>.from(combined['summary'] as Map);
+      }
+
       setState(() {
         _attendanceRecords = accumulatedRecords;
         _attendanceSummary = lastSummary;
+        // Real sheet data replaces any earlier simulated figures.
+        _simulatedParticipantCount = null;
       });
 
       // Generate class distribution chart

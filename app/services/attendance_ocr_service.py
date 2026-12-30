@@ -1,6 +1,9 @@
 import os
 import io
+import json
 import re
+import base64
+import time
 import tempfile
 import subprocess
 import glob
@@ -8,10 +11,22 @@ import logging
 from typing import List, Dict, Any, Tuple, Optional
 import cv2
 from app.utils.pdf_tools import is_pdf, pdf_to_png_pages
+from app.utils.errors import AppError, ValidationError
 import numpy as np
 from PIL import Image
 
 logger = logging.getLogger(__name__)
+
+# AI-vision extraction runs inside one web request (client and gunicorn give up at 120 s).
+AI_MAX_PAGES = 10
+AI_TIME_BUDGET_SECONDS = 90
+
+AI_ATTENDANCE_PROMPT = """This is one page of a student attendance sheet.
+List every table row that has a registration number (7 digits), top to bottom.
+Return ONLY a JSON array, no other text. Each item:
+{"reg_no": "2460001", "name": "student name", "signed": "yes" | "no" | "unsure"}
+"signed" says whether that row's signature cell has a handwritten signature or mark.
+Use "unsure" if it is faint or ambiguous. Never invent or complete rows you cannot see."""
 
 # Standard Department of Electronics & Communication Engineering (CUestIC)
 # Cohort and Academic Class mapping
@@ -305,6 +320,117 @@ class AttendanceOCRService:
             "total_pages": total_pages,
             "records": all_records,
             "summary": summary,
+        }
+
+    @classmethod
+    def _read_page_with_ai(cls, img: np.ndarray) -> List[Dict[str, Any]]:
+        """
+        Ask a configured vision model for the rows on one page.
+        Providers are called directly: the generic fallback helper retries without the
+        image, which would make a model invent attendance.
+        """
+        from app.services.ai_service import AIService, optimize_image_bytes
+
+        ok, png = cv2.imencode(".png", img)
+        if not ok:
+            raise ValidationError("Could not decode the attendance sheet image.")
+        image_b64, mime = optimize_image_bytes(png.tobytes(), max_dim=2000)
+
+        primary = AIService.get_default_provider_name()
+        order = ["grok", "gemini"] if primary in ("grok", "groq") else ["gemini", "grok"]
+        for name in order:
+            if not AIService.is_configured(name):
+                continue
+            try:
+                provider, _, _ = AIService.get_provider(provider_name=name)
+                text = provider.generate(
+                    prompt=AI_ATTENDANCE_PROMPT,
+                    image_base64=image_b64,
+                    image_mime_type=mime,
+                    max_tokens=8192,
+                    timeout=45,
+                )
+                # A truncated or non-JSON answer raises here rather than losing rows silently.
+                rows = json.loads(text[text.index("["):text.rindex("]") + 1])
+                return [r for r in rows if isinstance(r, dict)]
+            except Exception as e:
+                logger.warning("AI attendance read failed with %s: %s", name, type(e).__name__)
+
+        raise AppError(
+            "The AI service could not read this attendance sheet. Please try again with a clear, "
+            "upright photo of one page, or add participants manually.",
+            code="AI_EXTRACTION_FAILED",
+            status_code=502,
+        )
+
+    @classmethod
+    def process_with_vision_ai(
+        cls,
+        file_bytes: bytes,
+        filename: str = "attendance_sheet",
+        member_directory: Optional[Dict[str, str]] = None,
+        existing_records: Optional[List[Dict[str, Any]]] = None
+    ) -> Dict[str, Any]:
+        """
+        Same result shape as process_attendance_file, using a hosted vision model instead of
+        local OCR (for hosts without the ~630 MB OCR needs).
+        """
+        page_images = cls.extract_page_images(file_bytes)
+        if not page_images:
+            return {
+                "success": False,
+                "error": "Failed to extract or decode images from the provided file.",
+                "records": [],
+                "summary": {},
+            }
+        if len(page_images) > AI_MAX_PAGES:
+            raise ValidationError(f"Upload at most {AI_MAX_PAGES} pages at a time.")
+
+        seen = {
+            r.get("reg_no") for r in existing_records or []
+            if r.get("status") == "Verified" and r.get("reg_no")
+        }
+        records: List[Dict[str, Any]] = []
+        deadline = time.monotonic() + AI_TIME_BUDGET_SECONDS
+
+        for page_idx, img in enumerate(page_images, start=1):
+            if time.monotonic() > deadline:
+                raise ValidationError("This file takes too long to read. Upload fewer pages at a time.")
+
+            for row in cls._read_page_with_ai(img):
+                match = re.search(r"\b(2[0-6]\d{5})\b", str(row.get("reg_no", "")))
+                if not match:
+                    continue
+                reg_no = match.group(1)
+                signed = str(row.get("signed", "")).strip().lower()
+                is_duplicate = reg_no in seen
+                if is_duplicate:
+                    status = "Duplicate"
+                elif signed == "yes":
+                    status = "Verified"
+                    seen.add(reg_no)
+                elif signed == "no":
+                    status = "Excluded"
+                else:
+                    status = "Review Required"
+
+                records.append({
+                    "reg_no": reg_no,
+                    "student_name": str(row.get("name") or "").strip(),
+                    "page_number": page_idx,
+                    "signature_detected": signed == "yes",
+                    "confidence": "High" if signed in ("yes", "no") else "Low",
+                    "status": status,
+                    "mapped_class": cls.map_registration_to_class(reg_no, member_directory),
+                    "is_duplicate": is_duplicate,
+                })
+
+        return {
+            "success": True,
+            "filename": filename,
+            "total_pages": len(page_images),
+            "records": records,
+            "summary": cls.compute_attendance_summary(records),
         }
 
     @classmethod
